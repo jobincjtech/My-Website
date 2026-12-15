@@ -1822,7 +1822,6 @@ body {font-family:'DM Sans',system-ui,sans-serif}
   function savedPermissions(userId) {
     const local = getUserFeats()[userId];
     const user = getRenderableUsers().find(item => item.id === userId);
-    if (location.protocol === 'file:' && local) return local;
     return sharedPermissions(user) ?? local ?? {};
   }
 
@@ -2577,8 +2576,7 @@ body {font-family:'DM Sans',system-ui,sans-serif}
   }
 
   async function storePermissions(userId, permissions) {
-    if (location.protocol === 'file:' || !GS_CONFIG.USE_GOOGLE_SHEETS ||
-        GS_CONFIG.SCRIPT_URL === 'PASTE_YOUR_APPS_SCRIPT_URL_HERE') {
+    if (!GS_CONFIG.USE_GOOGLE_SHEETS || GS_CONFIG.SCRIPT_URL === 'PASTE_YOUR_APPS_SCRIPT_URL_HERE') {
       const local = getUserFeats();
       local[userId] = permissions;
       saveUserFeats(local);
