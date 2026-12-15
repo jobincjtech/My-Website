@@ -1474,8 +1474,14 @@ body {font-family:'DM Sans',system-ui,sans-serif}
      GOOGLE SHEETS API LAYER
   ════════════════════════════════════════════════════════ */
   async function gsCall(action, payload = {}) {
-    const url = GS_CONFIG.SCRIPT_URL + '?action=' + action + '&payload=' + encodeURIComponent(JSON.stringify(payload));
-    const res = await fetch(url);
+    const url = new URL(GS_CONFIG.SCRIPT_URL);
+    url.searchParams.set('action', action);
+    url.searchParams.set('payload', JSON.stringify(payload));
+    // The legacy endpoint uses GET for reads and writes. Force a fresh trip for
+    // both so an old response cannot stand in for a save or its verification.
+    url.searchParams.set('_request', globalThis.crypto?.randomUUID?.() ?? String(Date.now() + Math.random()));
+    const res = await fetch(url.href, {cache:'no-store'});
+    if (!res.ok) throw new Error('Google Apps Script returned HTTP ' + res.status);
     const json = await res.json();
     if (!json.ok) throw new Error(json.error || 'GS error');
     return json.data;
@@ -2450,7 +2456,8 @@ body {font-family:'DM Sans',system-ui,sans-serif}
     const users = getRenderableUsers();
     const u = users.find(u => u.id===userId);
     if (!u) { panel.innerHTML = ''; return; }
-    const overrides = {...savedPermissions(userId), ..._pendingPerms[userId]};
+    const draft = getPermissionDrafts()[userId];
+    const overrides = {...(draft?.permissions ?? savedPermissions(userId)), ..._pendingPerms[userId]};
 
     panel.innerHTML = '';
     // User label
@@ -2472,6 +2479,13 @@ body {font-family:'DM Sans',system-ui,sans-serif}
     help.style.cssText = 'color:var(--text-muted);font-size:12px;margin:0 0 12px;';
     help.textContent = 'Force ON opens the tool. Save & Download also grants PDF, image and HTML export unless individually overridden. PDF Pass is separate. Locked tools show the payment prompt.';
     panel.appendChild(help);
+    if (draft) {
+      const status = document.createElement('p');
+      status.setAttribute('role', 'status');
+      status.style.cssText = 'color:var(--text-muted);font-size:12px;margin:0 0 12px;';
+      status.textContent = draft.message || 'Permission changes are saved as a draft in this browser.';
+      panel.appendChild(status);
+    }
 
     // Feature grid
     const grid = document.createElement('div');
@@ -2536,32 +2550,54 @@ body {font-family:'DM Sans',system-ui,sans-serif}
     const togEl = document.getElementById(`ufeat_${userId}_${key}`);
     if (togEl) {
       const parent = _pendingPerms[userId] && Object.hasOwn(_pendingPerms[userId], 'download')
-        ? _pendingPerms[userId].download : savedPermissions(userId).download;
+        ? _pendingPerms[userId].download : (getPermissionDrafts()[userId]?.permissions ?? savedPermissions(userId)).download;
       togEl.checked = mode === 'on' || (mode === 'inherit' && parent === true &&
         ['savePdfBtn','saveImageBtn','downloadHtmlBtn'].includes(key));
     }
   }
 
   let savingPermissions = false;
+  const PERMISSION_DRAFT_KEY = 'jt_user_feature_drafts';
+
+  function getPermissionDrafts() {
+    try { return JSON.parse(localStorage.getItem(PERMISSION_DRAFT_KEY) || '{}'); }
+    catch { return {}; }
+  }
+
+  function setPermissionDraft(userId, draft) {
+    const drafts = getPermissionDrafts();
+    if (draft) drafts[userId] = draft;
+    else delete drafts[userId];
+    localStorage.setItem(PERMISSION_DRAFT_KEY, JSON.stringify(drafts));
+  }
+
+  async function permissionRequest(action, payload, errorMessage) {
+    try { return await gsCall(action, payload); }
+    catch { throw new Error(errorMessage); }
+  }
 
   async function storePermissions(userId, permissions) {
-    const local = getUserFeats();
-    local[userId] = permissions;
-    saveUserFeats(local);
     if (location.protocol === 'file:' || !GS_CONFIG.USE_GOOGLE_SHEETS ||
-        GS_CONFIG.SCRIPT_URL === 'PASTE_YOUR_APPS_SCRIPT_URL_HERE') return 'local';
+        GS_CONFIG.SCRIPT_URL === 'PASTE_YOUR_APPS_SCRIPT_URL_HERE') {
+      const local = getUserFeats();
+      local[userId] = permissions;
+      saveUserFeats(local);
+      return 'local';
+    }
 
-    const fresh = await gsCall('getUsers');
+    const fresh = await permissionRequest('getUsers', {}, 'Could not read the users from Google Sheets.');
     const account = fresh.find((record, index) => normalizeUserRecord(record, index)?.id === userId);
     if (!account) throw new Error('The user is missing from the shared account list.');
-    await gsCall('saveUser', {user: {...account, featurePermissions: JSON.stringify(permissions)}});
-    const verified = await gsCall('getUsers');
+    await permissionRequest('saveUser', {user: {...account, featurePermissions: JSON.stringify(permissions)}},
+      'The Google Apps Script saveUser handler rejected or did not complete the save.');
+    const verified = await permissionRequest('getUsers', {}, 'The save was sent, but Google Sheets could not be read back to verify it.');
     _gsUsers = verified;
     const updated = verified.find((record, index) => normalizeUserRecord(record, index)?.id === userId);
     const shared = sharedPermissions(updated);
-    if (!shared || Object.keys(shared).length !== Object.keys(permissions).length ||
+    if (!shared) throw new Error('Google Apps Script did not return the saved featurePermissions field.');
+    if (Object.keys(shared).length !== Object.keys(permissions).length ||
         Object.entries(permissions).some(([key, value]) => shared[key] !== value)) {
-      throw new Error('Google Sheets did not return the saved permissions.');
+      throw new Error('Google Sheets still shows a different set of permissions after saving.');
     }
     return 'shared';
   }
@@ -2573,12 +2609,16 @@ body {font-family:'DM Sans',system-ui,sans-serif}
     const controls = [...panel.querySelectorAll('button,input,select')];
     controls.forEach(el => { el.disabled = true; });
     try {
+      setPermissionDraft(userId, {permissions});
       const result = await storePermissions(userId, permissions);
+      setPermissionDraft(userId, null);
       delete _pendingPerms[userId];
       showToast(result === 'shared' ? 'Permissions saved and verified in Google Sheets.' : 'Permissions saved for this browser and page address.', '✓');
     } catch (error) {
       console.warn('Shared permission save could not be verified:', error.message);
-      showToast('Shared save could not be verified. Other browsers may still show locked tools.', '⚠');
+      const message = error.message + ' Changes are kept as a draft until the shared save succeeds.';
+      try { setPermissionDraft(userId, {permissions, message}); } catch {}
+      showToast(message, '⚠');
     } finally {
       savingPermissions = false;
       controls.forEach(el => { el.disabled = false; });
@@ -2589,7 +2629,7 @@ body {font-family:'DM Sans',system-ui,sans-serif}
 
   function saveUserPerms(userId) {
     if (!isAdminUser()) return;
-    const values = {...savedPermissions(userId), ..._pendingPerms[userId]};
+    const values = {...(getPermissionDrafts()[userId]?.permissions ?? savedPermissions(userId)), ..._pendingPerms[userId]};
     return commitUserPermissions(userId, Object.fromEntries(Object.entries(values).filter(([, value]) => typeof value === 'boolean')));
   }
 
