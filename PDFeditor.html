@@ -719,10 +719,9 @@
       text-shadow: none !important;
       -webkit-text-stroke: 0 transparent !important;
     }
-    .editable-text:focus,
-    .editable-text.edited {
-      color: var(--edit-color, #111827) !important;
-    }
+    .editable-text:focus:not(.edited) { color: transparent !important; }
+    .editable-text.edited { color: var(--edit-color, #111827) !important; }
+    .editable-text.edited[data-preserve-glyphs="true"] { color: transparent !important; }
     .editable-text::selection { background: transparent !important; }
     .editable-text::-moz-selection { background: transparent !important; }
 
@@ -2986,47 +2985,120 @@ body {font-family:'DM Sans',system-ui,sans-serif}
   }
 
 
-  function mapPdfFontToBrowser(fontName, pdfStyle){
-    const raw = ((pdfStyle && (pdfStyle.fontFamily || pdfStyle.name)) || fontName || '').toString();
-    const n = raw.toLowerCase();
-    if(n.includes('courier') || n.includes('mono') || n.includes('consolas')) return 'Courier New, Courier, monospace';
-    if(n.includes('times') || n.includes('serif') || n.includes('roman') || n.includes('cambria') || n.includes('garamond')) return 'Times New Roman, Times, Cambria, Georgia, serif';
-    if(n.includes('calibri')) return 'Calibri, Arial, Helvetica, sans-serif';
-    if(n.includes('verdana')) return 'Verdana, Arial, Helvetica, sans-serif';
-    if(n.includes('helvetica') || n.includes('arial') || n.includes('sans')) return 'Arial, Helvetica, sans-serif';
-    return 'Times New Roman, Times, Cambria, Georgia, serif';
+  function getPdfFontAppearance(page, fontId, style) {
+    const font = page.commonObjs.has(fontId) ? page.commonObjs.get(fontId) : null;
+    const name = String(font?.name || '').replace(/^[A-Z]{6}\+/, '');
+    const marker = name.toLowerCase();
+    const generic = String(style?.fontFamily || '').toLowerCase();
+    const systemFamily = name.replace(/[-, ]*(?:BoldItalic|BoldOblique|SemiBold|ExtraBold|Bold|Italic|Oblique|Regular|Roman|Light|Medium|Black|PSMT|MT)+$/gi, '').trim();
+    const familyNames = {
+      arial: '"Arial", "Helvetica", sans-serif',
+      helvetica: '"Helvetica", "Arial", sans-serif',
+      calibri: '"Calibri", "Carlito", "Arial", sans-serif',
+      cambria: '"Cambria", "Caladea", Georgia, serif',
+      times: '"Times New Roman", Times, serif',
+      courier: '"Courier New", Courier, monospace',
+      verdana: '"Verdana", sans-serif',
+      tahoma: '"Tahoma", "Arial", sans-serif'
+    };
+    const known = Object.keys(familyNames).find(family => marker.includes(family));
+    const fallback = /mono|courier/.test(generic) ? 'monospace'
+      : /sans/.test(generic) ? 'sans-serif' : /serif/.test(generic) ? 'serif' : 'sans-serif';
+    const namedFamily = /^[\p{L}\p{N} _-]+$/u.test(systemFamily) ? '"' + systemFamily + '", ' : '';
+    return {
+      family: known ? familyNames[known] : namedFamily + fallback,
+      weight: /black|heavy/.test(marker) ? '900' : /semibold|demi/.test(marker) ? '600'
+        : /bold/.test(marker) || font?.bold || font?.black ? '700' : /light/.test(marker) ? '300' : '400',
+      style: /italic|oblique/.test(marker) || font?.italic ? 'italic' : 'normal'
+    };
   }
-  function applyPdfFontTraits(el, fontName, item){
-    const n = (fontName || '').toLowerCase();
-    if(n.includes('bold') || n.includes('black') || n.includes('semibold') || n.includes('demi')) el.style.fontWeight = '700';
-    else el.style.fontWeight = '400';
-    if(n.includes('italic') || n.includes('oblique')) el.style.fontStyle = 'italic';
-    else el.style.fontStyle = 'normal';
-    el.style.fontVariantLigatures = 'none';
-    el.style.textRendering = 'geometricPrecision';
-    el.style.webkitFontSmoothing = 'antialiased';
+
+  function samplePdfInk(x, y, width, height) {
+    const left = _clamp(Math.floor(x), 0, pdfCanvas.width - 1);
+    const top = _clamp(Math.floor(y), 0, pdfCanvas.height - 1);
+    const right = _clamp(Math.ceil(x + width), left + 1, pdfCanvas.width);
+    const bottom = _clamp(Math.ceil(y + height), top + 1, pdfCanvas.height);
+    const {data} = pdfCanvas.getContext('2d').getImageData(left, top, right - left, bottom - top);
+    const buckets = new Map();
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i + 3] < 128) continue;
+      const key = (data[i] >> 4) * 256 + (data[i + 1] >> 4) * 16 + (data[i + 2] >> 4);
+      let bucket = buckets.get(key);
+      if (!bucket) { bucket = {rgb:[0, 0, 0], count:0}; buckets.set(key, bucket); }
+      for (let channel = 0; channel < 3; channel++) bucket.rgb[channel] += data[i + channel];
+      bucket.count++;
+    }
+    const colors = [...buckets.values()].sort((a, b) => b.count - a.count);
+    for (const color of colors) color.rgb = color.rgb.map(value => Math.round(value / color.count));
+    const background = colors[0]?.rgb || [255, 255, 255];
+    let ink = background[0] + background[1] + background[2] > 382 ? [0, 0, 0] : [255, 255, 255];
+    let best = 0;
+    for (const color of colors.slice(1)) {
+      const contrast = Math.hypot(...color.rgb.map((value, channel) => value - background[channel]));
+      const score = contrast > 27 ? contrast ** 3 * Math.sqrt(color.count) : 0;
+      if (score > best) { ink = color.rgb; best = score; }
+    }
+    return {ink, background};
   }
-  function getTextColorAtElement(x,y,w,h){
-    try{
-      const ctx=pdfCanvas.getContext('2d',{willReadFrequently:true});
-      const pts=[];
-      for(let i=0;i<8;i++) pts.push([x + (w*(i+0.5)/8), y + h*0.55]);
-      let dark=[];
-      pts.forEach(([px,py])=>{
-        const sx=Math.max(0,Math.min(pdfCanvas.width-1,Math.round(px)));
-        const sy=Math.max(0,Math.min(pdfCanvas.height-1,Math.round(py)));
-        const d=ctx.getImageData(sx,sy,1,1).data;
-        if(d[3] && ((d[0]+d[1]+d[2])/3)<170) dark.push(d);
-      });
-      if(!dark.length) return '#111827';
-      const r=dark.reduce((a,d)=>a+d[0],0)/dark.length, g=dark.reduce((a,d)=>a+d[1],0)/dark.length, b=dark.reduce((a,d)=>a+d[2],0)/dark.length;
-      return rgbToCss(r,g,b);
-    }catch{return '#111827';}
+
+  const embeddedFontsByPage = new WeakMap();
+  const embeddedTextFonts = new WeakMap();
+
+  async function getEmbeddedTextFonts(page) {
+    if (embeddedFontsByPage.has(page)) return embeddedFontsByPage.get(page);
+    const load = (async () => {
+      const {fnArray, argsArray} = await page.getOperatorList();
+      const ops = pdfjsLib.OPS;
+      const fonts = new Map();
+      const stack = [];
+      let current = null;
+      for (let i = 0; i < fnArray.length; i++) {
+        const op = fnArray[i];
+        if (op === ops.save || op === ops.paintFormXObjectBegin) stack.push(current);
+        else if (op === ops.restore || op === ops.paintFormXObjectEnd) current = stack.pop() ?? null;
+        else if (op === ops.setFont) {
+          const id = argsArray[i]?.[0];
+          if (!fonts.has(id) && page.commonObjs.has(id)) {
+            const font = page.commonObjs.get(id);
+            if (font.attached && !font.missingFile && /^g_[a-z0-9_]+$/i.test(font.loadedName) &&
+                [...document.fonts].some(face => face.family.replace(/['"]/g, '') === font.loadedName && face.status === 'loaded')) {
+              fonts.set(id, {family: font.loadedName, glyphs: new Map()});
+            }
+          }
+          current = fonts.get(id) || null;
+        } else if (current && op === ops.showText) {
+          for (const glyph of argsArray[i]?.[0] || []) {
+            if (!glyph?.isInFont || !glyph.fontChar || glyph.accent) continue;
+            const character = glyph.unicode?.normalize('NFKC');
+            if (character && [...character].length === 1 && character !== '\0' && !current.glyphs.has(character)) {
+              current.glyphs.set(character, glyph.fontChar);
+            }
+          }
+        }
+      }
+      return fonts;
+    })().catch(() => new Map());
+    embeddedFontsByPage.set(page, load);
+    return load;
+  }
+
+  function fontRuns(value, embedded, fontSize, fallbackFont) {
+    if (!embedded) return [{font:fallbackFont, text:value.replace(/\0/g, ' ')}];
+    const runs = [];
+    for (const character of value) {
+      const mapped = embedded.glyphs.get(character);
+      const font = mapped ? fontSize + 'px "' + embedded.family + '"' : fallbackFont;
+      const text = mapped || (character === '\0' ? ' ' : character);
+      const last = runs.at(-1);
+      if (last?.font === font) last.text += text;
+      else runs.push({font, text});
+    }
+    return runs;
   }
 
   async function rebuildEditableText(pageNum, pageObj) {
     const page = pageObj || await pdfDoc.getPage(pageNum);
-    const textContent = await page.getTextContent();
+    const [textContent, embeddedFonts] = await Promise.all([page.getTextContent(), getEmbeddedTextFonts(page)]);
     currentPageTextItems = textContent.items || [];
     textLayer.innerHTML = '';
     plainText.value = '';
@@ -3046,7 +3118,8 @@ body {font-family:'DM Sans',system-ui,sans-serif}
         const left = tx[4];
         const top = tx[5] - fontHeight;
         const width = Math.max(1, (item.width || 0) * currentScale);
-        return { item, tx, left, top, right: left + width, width, fontHeight, baseY: tx[5] };
+        const colors = samplePdfInk(left, top, width, fontHeight * 1.08);
+        return { item, tx, left, top, right: left + width, width, fontHeight, baseY: tx[5], colors };
       })
       .sort((a,b) => (a.top - b.top) || (a.left - b.left));
 
@@ -3093,7 +3166,10 @@ body {font-family:'DM Sans',system-ui,sans-serif}
           ? Math.max(line.fontHeight * 2.4, 30)
           : Math.max(line.fontHeight * 5.5, 72);
 
-        if (gap > splitGap) {
+        const hueDifference = Math.hypot(...part.colors.ink.map((value, i) => value - prev.colors.ink[i]));
+        const sameStyle = part.item.fontName === prev.item.fontName &&
+          Math.abs(part.fontHeight - prev.fontHeight) < 0.25 && hueDifference < 45;
+        if (gap > splitGap || !sameStyle) {
           pushSeg();
           seg = { items: [part], top: part.top, left: part.left, right: part.right, fontHeight: part.fontHeight, baseY: part.baseY };
         } else {
@@ -3142,9 +3218,20 @@ body {font-family:'DM Sans',system-ui,sans-serif}
 
       const item = first.item;
       const pdfStyle = (textContent.styles && item.fontName) ? textContent.styles[item.fontName] : null;
-      const mappedFont = (typeof mapPdfFontToBrowser === 'function') ? mapPdfFontToBrowser(item.fontName, pdfStyle) : 'Arial, sans-serif';
-      div.style.fontFamily = mappedFont || 'Arial, sans-serif';
-      if (typeof applyPdfFontTraits === 'function') applyPdfFontTraits(div, item.fontName || (pdfStyle && pdfStyle.fontFamily) || '', item);
+      const appearance = getPdfFontAppearance(page, item.fontName, pdfStyle);
+      div.style.fontFamily = appearance.family;
+      div.style.fontWeight = appearance.weight;
+      div.style.fontStyle = appearance.style;
+      div.dataset.originalFont = appearance.family;
+      const embeddedFont = embeddedFonts.get(item.fontName);
+      if (embeddedFont?.glyphs.size) embeddedTextFonts.set(div, embeddedFont);
+
+      const {ink, background} = first.colors;
+      div.dataset.textColor = rgbToCss(...ink);
+      div.dataset.ink = ink.join(',');
+      div.dataset.paper = background.join(',');
+      div.style.setProperty('--edit-color', div.dataset.textColor);
+      div.style.setProperty('caret-color', div.dataset.textColor, 'important');
 
       div.style.color = 'transparent';
       div.style.transformOrigin = 'left top';
@@ -3158,8 +3245,10 @@ body {font-family:'DM Sans',system-ui,sans-serif}
       div.style.borderColor = 'transparent';
       div.style.boxShadow = 'none';
       div.dataset.origText = text;
+      div.dataset.baseline = String(first.baseY);
+      div.dataset.horizontal = String(Math.abs(first.tx[1]) < 0.01 && first.tx[0] > 0 && first.item.dir !== 'rtl');
       div.dataset.origW = String(width);
-      div.dataset.origH = String(Math.max(fontHeight * 1.35, 12));
+      div.dataset.origH = String(Math.max(fontHeight * 1.19, 8));
       div.dataset.origLeft = String(left);
       div.dataset.origTop = String(top);
 
@@ -3169,7 +3258,7 @@ body {font-family:'DM Sans',system-ui,sans-serif}
         if (typeof isFeatOn === 'function' && !isFeatOn('editText')) { div.blur(); return; }
         if (typeof clearOverlayTextSelection === 'function') clearOverlayTextSelection();
         activeTextEl = div;
-        div.style.color = getTextColorAtElement(left, top, width, fontHeight * 1.2) || '#111827';
+        div.style.color = div.dataset.edited === '1' ? div.dataset.textColor : 'transparent';
         div.style.background = 'transparent';
         div.style.borderColor = 'transparent';
         div.style.boxShadow = 'none';
@@ -3179,9 +3268,10 @@ body {font-family:'DM Sans',system-ui,sans-serif}
 
       div.addEventListener('input', () => {
         activeTextEl = div;
-        div.classList.add('edited');
-        div.dataset.edited = '1';
-        div.style.color = getTextColorAtElement(left, top, width, fontHeight * 1.2) || '#111827';
+        const changed = div.innerText !== div.dataset.origText || div.dataset.formatChanged === 'true';
+        div.classList.toggle('edited', changed);
+        div.dataset.edited = changed ? '1' : '0';
+        div.style.color = div.dataset.edited === '1' ? div.dataset.textColor : 'transparent';
         div.style.background = 'transparent';
         div.style.borderColor = 'transparent';
         div.style.boxShadow = 'none';
@@ -3198,7 +3288,7 @@ body {font-family:'DM Sans',system-ui,sans-serif}
       div.addEventListener('blur', () => {
         if (div.dataset.edited === '1') {
           div.classList.add('edited');
-          div.style.color = getTextColorAtElement(left, top, width, fontHeight * 1.2) || '#111827';
+          div.style.color = div.dataset.edited === '1' ? div.dataset.textColor : 'transparent';
           div.style.background = 'transparent';
           div.style.borderColor = 'transparent';
           div.style.boxShadow = 'none';
@@ -3277,30 +3367,17 @@ body {font-family:'DM Sans',system-ui,sans-serif}
   /* Smart text mask: hides only the original PDF glyph pixels underneath edited text.
      It does NOT paint a full white rectangle, so watermark/background stays visible. */
   function _clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
-  function _lum(r,g,b) { return 0.2126*r + 0.7152*g + 0.0722*b; }
-  function _elBox(el, pad = 3) {
-    const left = parseFloat(el.style.left) || el.offsetLeft || 0;
-    const top = parseFloat(el.style.top) || el.offsetTop || 0;
-    const fs = parseFloat(el.style.fontSize || getComputedStyle(el).fontSize || 14);
-    const originalW = parseFloat(el.dataset.origW || '0') || 0;
-    const originalH = parseFloat(el.dataset.origH || '0') || 0;
-    const w = Math.max(originalW, el.scrollWidth || 0, el.offsetWidth || 0, parseFloat(el.style.minWidth) || 0, (el.textContent || '').length * fs * 0.6, 8);
-    const h = Math.max(originalH, el.scrollHeight || 0, el.offsetHeight || 0, fs * 1.25, 8);
-    const x = Math.floor(_clamp(left - pad, 0, pdfCanvas.width - 1));
-    const y = Math.floor(_clamp(top - pad, 0, pdfCanvas.height - 1));
-    const x2 = Math.ceil(_clamp(left + w + pad, 0, pdfCanvas.width));
-    const y2 = Math.ceil(_clamp(top + h + pad, 0, pdfCanvas.height));
-    return { x, y, w: Math.max(1, x2 - x), h: Math.max(1, y2 - y) };
+  function _elBox(el, pad) {
+    const left = Number(el.dataset.origLeft);
+    const top = Number(el.dataset.origTop);
+    const x = _clamp(Math.floor(left - pad), 0, pdfCanvas.width - 1);
+    const y = _clamp(Math.floor(top - pad), 0, pdfCanvas.height - 1);
+    const right = _clamp(Math.ceil(left + Number(el.dataset.origW) + pad), x + 1, pdfCanvas.width);
+    const bottom = _clamp(Math.ceil(top + Number(el.dataset.origH) + pad), y + 1, pdfCanvas.height);
+    return {x, y, w:right - x, h:bottom - y};
   }
-  function _isLikelyGlyphPixel(data, idx) {
-    const r = data[idx], g = data[idx+1], b = data[idx+2], a = data[idx+3];
-    if (a < 5) return false;
-    const l = _lum(r,g,b);
-    // Most PDF text in these policy documents is dark/grey. Keep threshold strict
-    // enough so watermark/background is not removed.
-    return l < 135 || (l < 175 && Math.max(r,g,b) - Math.min(r,g,b) < 38);
-  }
-  function _localBackground(data, mask, w, h, x, y) {
+
+  function _localBackground(data, mask, w, h, x, y, background) {
     let rs=0, gs=0, bs=0, c=0;
     for (let rad=2; rad<=10 && c<4; rad+=2) {
       for (let yy=Math.max(0,y-rad); yy<=Math.min(h-1,y+rad); yy++) {
@@ -3309,26 +3386,33 @@ body {font-family:'DM Sans',system-ui,sans-serif}
           const mi = yy*w + xx;
           if (mask[mi]) continue;
           const di = mi*4;
-          const l = _lum(data[di], data[di+1], data[di+2]);
-          if (l < 145) continue;
+          if (data[di+3] < 128) continue;
           rs += data[di]; gs += data[di+1]; bs += data[di+2]; c++;
         }
       }
     }
     if (c) return [Math.round(rs/c), Math.round(gs/c), Math.round(bs/c), 255];
-    return [255,255,255,255];
+    return [...background, 255];
   }
+  const originalTextMasks = new WeakMap();
   function maskOriginalTextUnder(el) {
     if (!pdfCanvas || !textEditMaskCtx) return;
-    const box = _elBox(el, 4);
+    const cached = originalTextMasks.get(el);
+    if (cached) { textEditMaskCtx.putImageData(cached.image, cached.x, cached.y); return; }
+    const box = _elBox(el, 1);
     if (box.w <= 1 || box.h <= 1) return;
     const srcCtx = pdfCanvas.getContext('2d', { willReadFrequently: true });
     let src;
     try { src = srcCtx.getImageData(box.x, box.y, box.w, box.h); } catch { return; }
     const data = src.data;
     const baseMask = new Uint8Array(box.w * box.h);
-    for (let i=0, p=0; i<data.length; i+=4, p++) {
-      baseMask[p] = _isLikelyGlyphPixel(data, i) ? 1 : 0;
+    const ink = el.dataset.ink.split(',').map(Number);
+    const background = el.dataset.paper.split(',').map(Number);
+    const contrast = Math.hypot(...ink.map((value, channel) => value - background[channel]));
+    for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+      const bare = Math.hypot(data[i] - background[0], data[i + 1] - background[1], data[i + 2] - background[2]);
+      const inkDistance = Math.hypot(data[i] - ink[0], data[i + 1] - ink[1], data[i + 2] - ink[2]);
+      if (data[i + 3] >= 128 && bare > 20 && inkDistance <= Math.max(22, contrast * .72)) baseMask[p] = 1;
     }
     // Dilate 1px so anti-alias edges of the original text do not remain.
     const mask = new Uint8Array(baseMask.length);
@@ -3348,18 +3432,143 @@ body {font-family:'DM Sans',system-ui,sans-serif}
       for (let x=0; x<box.w; x++) {
         const p = y*box.w+x;
         if (!mask[p]) continue;
-        const [r,g,b,a] = _localBackground(data, mask, box.w, box.h, x, y);
+        const [r,g,b,a] = _localBackground(data, mask, box.w, box.h, x, y, background);
         const oi = p*4;
         od[oi]=r; od[oi+1]=g; od[oi+2]=b; od[oi+3]=a;
       }
     }
+    const glyphs = document.createElement('canvas');
+    glyphs.width = box.w;
+    glyphs.height = box.h;
+    const glyphContext = glyphs.getContext('2d');
+    const glyphImage = glyphContext.createImageData(box.w, box.h);
+    const columns = new Uint8Array(box.w);
+    const direction = ink.map((value, channel) => value - background[channel]);
+    const magnitude = contrast ** 2;
+    if (magnitude > 0) mask.forEach((on, pixel) => {
+      if (!on) return;
+      const i = pixel * 4;
+      const coverage = direction.reduce((total, value, channel) =>
+        total + value * (data[i + channel] - background[channel]), 0) / magnitude;
+      if (coverage < .025) return;
+      glyphImage.data.set(ink, i);
+      glyphImage.data[i + 3] = Math.min(255, Math.round(coverage * 255));
+      if (coverage > .11) columns[pixel % box.w] = 1;
+    });
+    glyphContext.putImageData(glyphImage, 0, 0);
+    originalTextMasks.set(el, {image:out, x:box.x, y:box.y, glyphs, columns});
     textEditMaskCtx.putImageData(out, box.x, box.y);
   }
+  // Reuse the original raster glyphs on either side of a single-line edit.
+  // Word boundaries give the bitmap a safe place to cut without clipping glyphs.
+  function paintTextChange(el) {
+    const original = el.dataset.origText;
+    const edited = el.innerText;
+    const source = originalTextMasks.get(el);
+    if (!source || el.dataset.formatChanged || el.dataset.horizontal !== 'true' ||
+        !/^[\x00\x20-\x7e]+$/.test(original) || !/^[\x00\x20-\x7e]*$/.test(edited)) return false;
+
+    let leading = 0;
+    while (leading < Math.min(original.length, edited.length) && original[leading] === edited[leading]) leading++;
+    let trailing = 0;
+    while (trailing < Math.min(original.length, edited.length) - leading &&
+           original[original.length - trailing - 1] === edited[edited.length - trailing - 1]) trailing++;
+    let prefix = original.slice(0, leading).match(/^.*\s+/)?.[0] || '';
+    const suffixCandidate = trailing ? original.slice(-trailing) : '';
+    const suffixBoundary = suffixCandidate.search(/\s(?=\S)/);
+    let suffix = suffixBoundary >= 0 ? suffixCandidate.slice(suffixBoundary) : '';
+    if (!prefix && !suffix) return false;
+
+    const ctx = textEditMaskCtx;
+    ctx.save();
+    const fallbackFont = [el.style.fontStyle, el.style.fontWeight, el.style.fontSize, el.style.fontFamily].join(' ');
+    const fontSize = parseFloat(el.style.fontSize);
+    const embedded = embeddedTextFonts.get(el);
+    const measure = value => fontRuns(value.replace(/\0/g, 'tt'), embedded, fontSize, fallbackFont).reduce((total, run) => {
+      ctx.font = run.font;
+      return total + ctx.measureText(run.text).width;
+    }, 0);
+    const scale = Number(el.dataset.origW) / measure(original);
+    if (!(scale >= 0.55 && scale <= 1.8)) { ctx.restore(); return false; }
+
+    const sourceLeft = Number(el.dataset.origLeft);
+    const textWidth = value => measure(value) * scale;
+    const prefixBody = prefix.trimEnd();
+    const suffixBody = suffix.trimStart();
+    const suffixStart = original.length - suffixBody.length;
+    const prefixSpace = textWidth(prefix) - textWidth(prefixBody);
+    const suffixSpace = textWidth(suffix) - textWidth(suffixBody);
+    const expectedPrefix = sourceLeft + textWidth(prefixBody) + prefixSpace / 2;
+    const expectedSuffix = sourceLeft + textWidth(original.slice(0, suffixStart)) - suffixSpace / 2;
+
+    function findWordGap(expected, spaceWidth) {
+      const target = expected - source.x;
+      // Full-width lines accumulate small differences between browser font
+      // metrics and PDF spacing. Accept narrow gaps and search around the
+      // measured position without requiring three completely empty columns.
+      const tolerance = Math.max(4, fontSize * .58, spaceWidth * 1.35);
+      const from = Math.max(1, Math.floor(target - tolerance));
+      const to = Math.min(source.columns.length - 2, Math.ceil(target + tolerance));
+      let best = null;
+      for (let col = from; col <= to; col++) {
+        if (source.columns[col]) continue;
+        const neighbors = Number(!source.columns[col - 1]) + Number(!source.columns[col + 1]);
+        const score = Math.abs(col - target) - neighbors * Math.min(1.5, spaceWidth / 3);
+        if (!best || score < best.score) best = {col, score};
+      }
+      return best?.col ?? null;
+    }
+
+    let prefixCut = prefix ? findWordGap(expectedPrefix, prefixSpace) : 0;
+    let suffixCut = suffix ? findWordGap(expectedSuffix, suffixSpace) : source.image.width;
+    if (prefixCut == null) { prefix = ''; prefixCut = 0; }
+    if (suffixCut == null || prefixCut >= suffixCut) { suffix = ''; suffixCut = source.image.width; }
+    if (!prefix && !suffix) { ctx.restore(); return false; }
+
+    const middle = edited.slice(prefix.length, edited.length - suffix.length);
+    const originalMiddle = original.slice(prefix.length, original.length - suffix.length);
+    const start = prefix ? source.x + prefixCut + prefixSpace / 2 : sourceLeft;
+    const originalEnd = source.x + suffixCut - (suffix ? suffixSpace / 2 : 0);
+    const changeInWidth = textWidth(middle) - textWidth(originalMiddle);
+    const middleWidth = Math.max(0, originalEnd - start + changeInWidth);
+    const suffixDestination = Math.round(start + middleWidth + suffixSpace / 2);
+
+    const glyphs = source.glyphs;
+    if (prefixCut > 0) ctx.drawImage(glyphs, 0, 0, prefixCut, glyphs.height, source.x, source.y, prefixCut, glyphs.height);
+    if (suffix) {
+      const width = glyphs.width - suffixCut;
+      ctx.drawImage(glyphs, suffixCut, 0, width, glyphs.height, suffixDestination, source.y, width, glyphs.height);
+    }
+    ctx.fillStyle = el.dataset.textColor;
+    ctx.textBaseline = 'alphabetic';
+    ctx.translate(start, Number(el.dataset.baseline));
+    if (middleWidth > 0) {
+      const runs = fontRuns(middle, embedded, fontSize, fallbackFont);
+      const widths = runs.map(run => {
+        ctx.font = run.font;
+        return ctx.measureText(run.text).width;
+      });
+      const width = widths.reduce((total, advance) => total + advance, 0);
+      if (width > 0) {
+        ctx.scale(Math.min(scale, middleWidth / width), 1);
+        let x = 0;
+        runs.forEach((run, index) => {
+          ctx.font = run.font;
+          ctx.fillText(run.text, x, 0);
+          x += widths[index];
+        });
+      }
+    }
+    ctx.restore();
+    return true;
+  }
+
   function repaintTextEditMasks() {
     if (!textEditMaskCtx) return;
     textEditMaskCtx.clearRect(0, 0, textEditMaskCanvas.width, textEditMaskCanvas.height);
-    const edited = [...textLayer.querySelectorAll('.editable-text')].filter(el => el.dataset.edited === '1' || document.activeElement === el);
+    const edited = [...textLayer.querySelectorAll('.editable-text')].filter(el => el.dataset.edited === '1');
     edited.forEach(maskOriginalTextUnder);
+    edited.forEach(el => { el.dataset.preserveGlyphs = String(paintTextChange(el)); });
   }
 
 
@@ -3382,23 +3591,29 @@ body {font-family:'DM Sans',system-ui,sans-serif}
   function applyTextFormat(cmd){
     if(!isFeatOn(cmd === 'bold' ? 'boldBtn' : 'italicBtn')){showToast('Formatting disabled.','✕');return;}
     const el=activeTextEl||selectedOverlayText; if(!el)return;
+    el.dataset.formatChanged = 'true';
     if(cmd==='bold'){const fw=el.style.fontWeight||getComputedStyle(el).fontWeight;el.style.fontWeight=(fw==='bold'||fw==='700'||fw===700)?'normal':'bold';}
     if(cmd==='italic')el.style.fontStyle=(el.style.fontStyle==='italic')?'normal':'italic';
     el.classList.add('edited');el.dataset.edited='1';el.focus();syncFormatToolbar(el);updatePlainText();
+    repaintTextEditMasks();
     logActivityThrottled('format:' + cmd + ':' + currentPage, 'PDF Edit', `Applied ${cmd} formatting on page ${currentPage}`);
   }
   function applyFontSize(){
     const el=activeTextEl||selectedOverlayText; if(!el)return;
+    el.dataset.formatChanged = 'true';
     const size=Math.max(6,Math.min(96,parseInt(fontSizeInput.value||'14',10)));
     el.style.fontSize=size+'px';el.classList.add('edited');el.dataset.edited='1';updatePlainText();syncFormatToolbar(el);
+    repaintTextEditMasks();
     logActivityThrottled('fontSize:' + currentPage, 'PDF Edit', `Changed text size to ${size}px on page ${currentPage}`);
   }
   function nudgeFontSize(d){fontSizeInput.value=Math.max(6,Math.min(96,(parseInt(fontSizeInput.value||'14',10)||14)+d));applyFontSize();}
   function applyFontFamily(){
     if(!isFeatOn('fontFamilySelect'))return;
     const el=activeTextEl||selectedOverlayText; if(!el||!fontFamilySelect)return;
+    el.dataset.formatChanged = 'true';
     const fam=fontFamilySelect.value || el.dataset.originalFont || 'Arial, sans-serif';
     el.style.fontFamily=fam; el.classList.add('edited'); el.dataset.edited='1'; el.focus(); updatePlainText(); syncFormatToolbar(el);
+    repaintTextEditMasks();
     logActivity('PDF Edit', `Changed font family on page ${currentPage}`);
   }
   [boldBtn,italicBtn,fontSizeInput,fontSizeDownBtn,fontSizeUpBtn,fontFamilySelect].filter(Boolean).forEach(c=>c.addEventListener('mousedown',e=>{if(c!==fontFamilySelect)e.preventDefault();const t=activeTextEl||selectedOverlayText;if(t)t.focus();}));
